@@ -14,6 +14,7 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -80,6 +81,10 @@ public class FloatingService extends Service {
     private boolean apagadoPorUsuario = false;
     private boolean dormido = false;
     private final Runnable tareaEscuchar = this::escuchar;
+    private AudioManager am;
+    private boolean silenciado = false;
+    private final Runnable tareaDesilenciar = this::desilenciar;
+    private static final int[] FLUJOS = {AudioManager.STREAM_MUSIC, AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM};
 
     @Override
     public IBinder onBind(Intent i) {
@@ -91,6 +96,7 @@ public class FloatingService extends Service {
         super.onCreate();
         iniciarPrimerPlano();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        am = (AudioManager) getSystemService(AUDIO_SERVICE);
         crearVista();
         iniciarVoz();
     }
@@ -105,6 +111,7 @@ public class FloatingService extends Service {
     @Override
     public void onDestroy() {
         h.removeCallbacksAndMessages(null);
+        desilenciar();
         escuchando = false;
         if (sr != null) {
             try { sr.destroy(); } catch (Exception ignored) { }
@@ -198,8 +205,11 @@ public class FloatingService extends Service {
         if (on) {
             iniciarPrimerPlano();
             escuchar();
-        } else if (sr != null) {
-            try { sr.cancel(); } catch (Exception ignored) { }
+        } else {
+            if (sr != null) {
+                try { sr.cancel(); } catch (Exception ignored) { }
+            }
+            desilenciar();
         }
         actualizarMic();
     }
@@ -226,6 +236,27 @@ public class FloatingService extends Service {
         }
     }
 
+    // Tapa el pitido del reconocedor de voz: silencia los sonidos justo
+    // cuando el microfono se reinicia y los devuelve apenas empieza a escuchar.
+    private void silenciar() {
+        if (am == null) return;
+        for (int f : FLUJOS) {
+            try { am.adjustStreamVolume(f, AudioManager.ADJUST_MUTE, 0); } catch (Exception ignored) { }
+        }
+        silenciado = true;
+        h.removeCallbacks(tareaDesilenciar);
+        h.postDelayed(tareaDesilenciar, 2500);
+    }
+
+    private void desilenciar() {
+        h.removeCallbacks(tareaDesilenciar);
+        if (am == null || !silenciado) return;
+        for (int f : FLUJOS) {
+            try { am.adjustStreamVolume(f, AudioManager.ADJUST_UNMUTE, 0); } catch (Exception ignored) { }
+        }
+        silenciado = false;
+    }
+
     private void escucharDeNuevo(long ms) {
         h.removeCallbacks(tareaEscuchar);
         if (escuchando) h.postDelayed(tareaEscuchar, ms);
@@ -250,6 +281,7 @@ public class FloatingService extends Service {
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-CL");
             i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
             i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            silenciar();
             sr.startListening(i);
         } catch (Exception e) {
             reiniciarReconocedor();
@@ -258,11 +290,14 @@ public class FloatingService extends Service {
     }
 
     private final RecognitionListener oyente = new RecognitionListener() {
-        @Override public void onReadyForSpeech(Bundle b) { }
+        @Override public void onReadyForSpeech(Bundle b) {
+            h.removeCallbacks(tareaDesilenciar);
+            h.postDelayed(tareaDesilenciar, 700);
+        }
         @Override public void onBeginningOfSpeech() { }
         @Override public void onRmsChanged(float v) { }
         @Override public void onBufferReceived(byte[] b) { }
-        @Override public void onEndOfSpeech() { }
+        @Override public void onEndOfSpeech() { silenciar(); }
         @Override public void onPartialResults(Bundle b) { }
         @Override public void onEvent(int t, Bundle b) { }
 
@@ -295,6 +330,7 @@ public class FloatingService extends Service {
         if (sr != null) {
             try { sr.cancel(); } catch (Exception ignored) { }
         }
+        desilenciar();
         tts.speak(texto, TextToSpeech.QUEUE_FLUSH, null, "resultado");
     }
 
