@@ -79,7 +79,6 @@ public class FloatingService extends Service {
     private boolean escuchando = false;
     private boolean hablando = false;
     private boolean apagadoPorUsuario = false;
-    private boolean dormido = false;
     private final Runnable tareaEscuchar = this::escuchar;
     private AudioManager am;
     private boolean silenciado = false;
@@ -216,13 +215,10 @@ public class FloatingService extends Service {
 
     private void actualizarMic() {
         if (botonMic != null) {
-            if (!escuchando) botonMic.setText("🎤 Micrófono: APAGADO");
-            else if (dormido) botonMic.setText("🎤 En pausa (di \"encender\")");
-            else botonMic.setText("🎤 Micrófono: ENCENDIDO");
+            botonMic.setText(escuchando ? "🎤 Micrófono: ENCENDIDO" : "🎤 Micrófono: APAGADO");
         }
         if (circulo != null) {
-            int borde = !escuchando ? Color.WHITE : (dormido ? Color.parseColor("#9E9E9E") : Color.parseColor(AMARILLO));
-            circulo.setStroke(dp(4), borde);
+            circulo.setStroke(dp(4), escuchando ? Color.parseColor(AMARILLO) : Color.WHITE);
         }
     }
 
@@ -339,23 +335,12 @@ public class FloatingService extends Service {
         for (String s : lista) {
             String t = s.toLowerCase(new Locale("es"));
             if (t.contains("apaga") || t.contains("silencio") || t.contains("desactiva") || t.contains("pausa")) {
-                if (!dormido) {
-                    dormido = true;
-                    actualizarMic();
-                    decir("Micrófono apagado. Di encender para volver.");
-                }
-                return;
-            }
-            if (t.contains("encend") || t.contains("enciende") || t.contains("prend") || t.contains("activa")) {
-                if (dormido) {
-                    dormido = false;
-                    actualizarMic();
-                    decir("Micrófono encendido");
-                }
+                apagadoPorUsuario = true;
+                activarMic(false);
+                decir("Micrófono apagado. Toca la burbuja para encenderlo.");
                 return;
             }
         }
-        if (dormido) return;
         for (String s : lista) {
             String t = s.toLowerCase(new Locale("es"));
             if (t.contains("borra")) {
@@ -510,7 +495,6 @@ public class FloatingService extends Service {
         panel.addView(resultado, rp);
 
         botonMic = boton("🎤 Micrófono", v -> {
-            dormido = false;
             boolean on = !escuchando;
             apagadoPorUsuario = !on;
             activarMic(on);
@@ -580,7 +564,15 @@ public class FloatingService extends Service {
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (!movio) {
-                            if (abierto) achicar(); else abrir();
+                            if (!escuchando && tienePermisoMic()) {
+                                apagadoPorUsuario = false;
+                                activarMic(true);
+                                decir("Micrófono encendido");
+                            } else if (abierto) {
+                                achicar();
+                            } else {
+                                abrir();
+                            }
                         }
                         return true;
                 }

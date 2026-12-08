@@ -46,7 +46,7 @@ public class MainActivity extends Activity {
         col.addView(titulo);
 
         TextView ayuda = new TextView(this);
-        ayuda.setText("Una burbuja que queda encima de Uber. Dile \"5 kilómetros a 10 mil\" (o \"10 lucas\") y te responde en voz alta si conviene. También puedes tocarla y escribir los km y el precio. Di \"borrar\" para limpiar. Borde amarillo = micrófono escuchando.");
+        ayuda.setText("Una burbuja que queda encima de Uber. Dile \"5 kilómetros a 10 mil\" (o \"10 lucas\") y te responde en voz alta si conviene. También puedes tocarla y escribir los km y el precio. Di \"borrar\" para limpiar y \"apagar\" para apagar el micrófono; para encenderlo, toca la burbuja. Borde amarillo = micrófono escuchando.");
         ayuda.setTextSize(16);
         col.addView(ayuda);
 
