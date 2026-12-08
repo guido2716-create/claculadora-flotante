@@ -1,5 +1,6 @@
 package cl.buenhogar.calculadora;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,13 +8,22 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -30,13 +40,27 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class FloatingService extends Service {
     private static final String AZUL = "#1F3A5F";
     private static final String VERDE = "#2E7D32";
     private static final String ROJO = "#C62828";
     private static final String GRIS = "#757575";
+    private static final String AMARILLO = "#FFC107";
+
+    private static final String[][] PALABRAS = {
+            {"un", "1"}, {"uno", "1"}, {"una", "1"}, {"dos", "2"}, {"tres", "3"}, {"cuatro", "4"},
+            {"cinco", "5"}, {"seis", "6"}, {"siete", "7"}, {"ocho", "8"}, {"nueve", "9"},
+            {"diez", "10"}, {"once", "11"}, {"doce", "12"}, {"trece", "13"}, {"catorce", "14"},
+            {"quince", "15"}, {"dieciseis", "16"}, {"diecisiete", "17"}, {"dieciocho", "18"},
+            {"diecinueve", "19"}, {"veinte", "20"}, {"treinta", "30"}, {"cuarenta", "40"},
+            {"cincuenta", "50"}
+    };
 
     private WindowManager wm;
     private WindowManager.LayoutParams lp;
@@ -44,7 +68,17 @@ public class FloatingService extends Service {
     private TextView burbuja, resultado;
     private GradientDrawable circulo;
     private EditText km, precio;
+    private Button botonMic;
     private boolean abierto = false;
+
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private SpeechRecognizer sr;
+    private TextToSpeech tts;
+    private boolean ttsListo = false;
+    private boolean escuchando = false;
+    private boolean hablando = false;
+    private boolean apagadoPorUsuario = false;
+    private final Runnable tareaEscuchar = this::escuchar;
 
     @Override
     public IBinder onBind(Intent i) {
@@ -57,16 +91,27 @@ public class FloatingService extends Service {
         iniciarPrimerPlano();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         crearVista();
+        iniciarVoz();
     }
 
     @Override
     public int onStartCommand(Intent i, int flags, int id) {
         iniciarPrimerPlano();
+        if (!escuchando && !apagadoPorUsuario && tienePermisoMic()) activarMic(true);
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        h.removeCallbacksAndMessages(null);
+        escuchando = false;
+        if (sr != null) {
+            try { sr.destroy(); } catch (Exception ignored) { }
+            sr = null;
+        }
+        if (tts != null) {
+            try { tts.shutdown(); } catch (Exception ignored) { }
+        }
         if (raiz != null) {
             try { wm.removeView(raiz); } catch (Exception ignored) { }
         }
@@ -75,6 +120,11 @@ public class FloatingService extends Service {
 
     private int dp(int v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    private boolean tienePermisoMic() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void iniciarPrimerPlano() {
@@ -93,14 +143,248 @@ public class FloatingService extends Service {
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
+        boolean mic = tienePermisoMic();
         try {
             if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                int tipo = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+                if (mic) tipo |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(1, n, tipo);
+            } else if (Build.VERSION.SDK_INT >= 30 && mic) {
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             } else {
                 startForeground(1, n);
             }
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } else {
+                    startForeground(1, n);
+                }
+            } catch (Exception ignored) { }
+        }
     }
+
+    // ---------------- Voz ----------------
+
+    private void iniciarVoz() {
+        tts = new TextToSpeech(this, estado -> {
+            if (estado == TextToSpeech.SUCCESS) {
+                int r = tts.setLanguage(new Locale("es", "CL"));
+                if (r < 0) tts.setLanguage(new Locale("es"));
+                ttsListo = true;
+            }
+        });
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override public void onStart(String id) { }
+            @Override public void onDone(String id) { h.post(() -> { hablando = false; escucharDeNuevo(300); }); }
+            @Override public void onError(String id) { h.post(() -> { hablando = false; escucharDeNuevo(300); }); }
+        });
+        if (tienePermisoMic()) activarMic(true); else actualizarMic();
+    }
+
+    private void activarMic(boolean on) {
+        if (on && !tienePermisoMic()) {
+            mensaje("Falta permiso de micrófono.\nÁbrelo en la app y dalo.");
+            return;
+        }
+        if (on && !SpeechRecognizer.isRecognitionAvailable(this)) {
+            mensaje("Este teléfono no tiene\nreconocimiento de voz.");
+            return;
+        }
+        escuchando = on;
+        h.removeCallbacks(tareaEscuchar);
+        if (on) {
+            iniciarPrimerPlano();
+            escuchar();
+        } else if (sr != null) {
+            try { sr.cancel(); } catch (Exception ignored) { }
+        }
+        actualizarMic();
+    }
+
+    private void actualizarMic() {
+        if (botonMic != null) {
+            botonMic.setText(escuchando ? "🎤 Micrófono: ENCENDIDO" : "🎤 Micrófono: APAGADO");
+        }
+        if (circulo != null) {
+            circulo.setStroke(dp(4), escuchando ? Color.parseColor(AMARILLO) : Color.WHITE);
+        }
+    }
+
+    private void mensaje(String texto) {
+        if (resultado != null) {
+            GradientDrawable g = new GradientDrawable();
+            g.setCornerRadius(dp(10));
+            g.setColor(Color.parseColor(GRIS));
+            resultado.setBackground(g);
+            resultado.setText(texto);
+        }
+    }
+
+    private void escucharDeNuevo(long ms) {
+        h.removeCallbacks(tareaEscuchar);
+        if (escuchando) h.postDelayed(tareaEscuchar, ms);
+    }
+
+    private void reiniciarReconocedor() {
+        if (sr != null) {
+            try { sr.destroy(); } catch (Exception ignored) { }
+            sr = null;
+        }
+    }
+
+    private void escuchar() {
+        if (!escuchando || hablando) return;
+        try {
+            if (sr == null) {
+                sr = SpeechRecognizer.createSpeechRecognizer(this);
+                sr.setRecognitionListener(oyente);
+            }
+            Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-CL");
+            i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+            i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            sr.startListening(i);
+        } catch (Exception e) {
+            reiniciarReconocedor();
+            escucharDeNuevo(1500);
+        }
+    }
+
+    private final RecognitionListener oyente = new RecognitionListener() {
+        @Override public void onReadyForSpeech(Bundle b) { }
+        @Override public void onBeginningOfSpeech() { }
+        @Override public void onRmsChanged(float v) { }
+        @Override public void onBufferReceived(byte[] b) { }
+        @Override public void onEndOfSpeech() { }
+        @Override public void onPartialResults(Bundle b) { }
+        @Override public void onEvent(int t, Bundle b) { }
+
+        @Override
+        public void onError(int e) {
+            if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                escuchando = false;
+                actualizarMic();
+                mensaje("Falta permiso de micrófono.\nÁbrelo en la app y dalo.");
+                return;
+            }
+            if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || e == SpeechRecognizer.ERROR_CLIENT) {
+                reiniciarReconocedor();
+            }
+            boolean rapido = e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
+            escucharDeNuevo(rapido ? 200 : 1500);
+        }
+
+        @Override
+        public void onResults(Bundle b) {
+            procesar(b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION));
+            escucharDeNuevo(250);
+        }
+    };
+
+    private void decir(String texto) {
+        if (!ttsListo || tts == null) return;
+        hablando = true;
+        h.removeCallbacks(tareaEscuchar);
+        if (sr != null) {
+            try { sr.cancel(); } catch (Exception ignored) { }
+        }
+        tts.speak(texto, TextToSpeech.QUEUE_FLUSH, null, "resultado");
+    }
+
+    private void procesar(ArrayList<String> lista) {
+        if (lista == null) return;
+        for (String s : lista) {
+            String t = s.toLowerCase(new Locale("es"));
+            if (t.contains("borra")) {
+                km.setText("");
+                precio.setText("");
+                decir("Borrado");
+                return;
+            }
+        }
+        for (String s : lista) {
+            double[] r = interpretar(s.toLowerCase(new Locale("es")));
+            if (r == null) continue;
+            double k = r[0];
+            long p = Math.round(r[1]);
+            km.setText(k == Math.floor(k) ? String.valueOf((long) k) : String.valueOf(k));
+            precio.setText(String.valueOf(p));
+            int minimo = getSharedPreferences("ajustes", MODE_PRIVATE).getInt("minimo", 400);
+            long porKm = Math.round(p / k);
+            boolean ok = porKm >= minimo;
+            decir((ok ? "Conviene. " : "No conviene. ") + porKm + " pesos por kilómetro");
+            return;
+        }
+    }
+
+    private static double num(String s) {
+        try { return Double.parseDouble(s.replace(',', '.')); } catch (Exception e) { return 0; }
+    }
+
+    static double[] interpretar(String entrada) {
+        String t = " " + entrada.replace("$", " ").replace("pesos", " ").replace("peso", " ") + " ";
+        t = t.replace("í", "i").replace("é", "e").replace("ó", "o").replace("á", "a").replace("ú", "u");
+        t = t.replaceAll("lucas?", " mil ");
+        t = t.replaceAll("kilometros?", " km ");
+        t = t.replaceAll("(\\d)\\s*kms?\\b", "$1 km ");
+        t = t.replaceAll("\\bkms?\\b", " km ");
+        for (String[] p : PALABRAS) t = t.replaceAll("\\b" + p[0] + "\\b", p[1]);
+        t = t.replaceAll("(\\d+) y medio", "$1,5");
+        t = t.replaceAll("(\\d+) (coma|punto) (\\d+)", "$1,$3");
+        t = t.replaceAll("(\\d)\\.(\\d{3})(?!\\d)", "$1$2");
+        t = t.replaceAll("(\\d)\\.(\\d{3})(?!\\d)", "$1$2");
+        t = t.replaceAll("(?<!\\d\\s)(?<!\\d)\\bmil\\b", "1 mil");
+        Matcher mm = Pattern.compile("(\\d+)\\s*mil\\s+(?:y\\s+)?(\\d{1,3})(?![\\d.,]|\\s*km|\\s*mil)").matcher(t);
+        StringBuffer sb = new StringBuffer();
+        while (mm.find()) {
+            long v = Long.parseLong(mm.group(1)) * 1000 + Long.parseLong(mm.group(2));
+            mm.appendReplacement(sb, v + " ");
+        }
+        mm.appendTail(sb);
+        t = sb.toString();
+
+        Double kmVal = null;
+        Double precioVal = null;
+        int ks = -1, ke = -1;
+        Matcher mk = Pattern.compile("(\\d+(?:[.,]\\d+)?)\\s*km").matcher(t);
+        if (mk.find()) {
+            kmVal = num(mk.group(1));
+            ks = mk.start();
+            ke = mk.end();
+        }
+        List<double[]> otros = new ArrayList<>();
+        Matcher mn = Pattern.compile("(\\d+(?:[.,]\\d+)?)(\\s*mil\\b)?").matcher(t);
+        while (mn.find()) {
+            if (ks >= 0 && mn.start() >= ks && mn.start() < ke) continue;
+            double v = num(mn.group(1));
+            boolean conMil = mn.group(2) != null;
+            if (conMil) v *= 1000;
+            otros.add(new double[]{v, conMil ? 1 : 0});
+        }
+        if (kmVal == null) {
+            if (otros.size() < 2) return null;
+            double[] a = otros.get(0), b = otros.get(1);
+            if (a[1] == 0 && b[1] == 0) return null;
+            if (a[1] == 1 && b[1] == 0) {
+                kmVal = b[0];
+                precioVal = a[0];
+            } else {
+                kmVal = a[0];
+                precioVal = b[0];
+            }
+        } else {
+            if (otros.isEmpty()) return null;
+            precioVal = otros.get(0)[0];
+        }
+        if (precioVal < 100) precioVal *= 1000;
+        if (kmVal <= 0 || precioVal <= 0) return null;
+        return new double[]{kmVal, precioVal};
+    }
+
+    // ---------------- Vista ----------------
 
     private EditText casilla(String hint, int tipo, int accion) {
         EditText e = new EditText(this);
@@ -137,9 +421,9 @@ public class FloatingService extends Service {
         circulo = new GradientDrawable();
         circulo.setShape(GradientDrawable.OVAL);
         circulo.setColor(Color.parseColor(AZUL));
-        circulo.setStroke(dp(2), Color.WHITE);
+        circulo.setStroke(dp(4), Color.WHITE);
         burbuja.setBackground(circulo);
-        raiz.addView(burbuja, new LinearLayout.LayoutParams(dp(60), dp(60)));
+        raiz.addView(burbuja, new LinearLayout.LayoutParams(dp(64), dp(64)));
 
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -165,20 +449,27 @@ public class FloatingService extends Service {
         rp.topMargin = dp(6);
         panel.addView(resultado, rp);
 
+        botonMic = boton("🎤 Micrófono", v -> {
+            boolean on = !escuchando;
+            apagadoPorUsuario = !on;
+            activarMic(on);
+        });
+        botonMic.setTextSize(15);
+        panel.addView(botonMic, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         LinearLayout fila = new LinearLayout(this);
         fila.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         fila.addView(boton("Borrar", v -> {
             km.setText("");
             precio.setText("");
             km.requestFocus();
-        }), bp);
+        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         fila.addView(boton("Achicar", v -> achicar()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         fila.addView(boton("Cerrar", v -> stopSelf()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(fila);
 
         panel.setVisibility(View.GONE);
-        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(240), ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(250), ViewGroup.LayoutParams.WRAP_CONTENT);
         pp.topMargin = dp(4);
         raiz.addView(panel, pp);
 
@@ -190,6 +481,7 @@ public class FloatingService extends Service {
         km.addTextChangedListener(w);
         precio.addTextChangedListener(w);
         calcular();
+        actualizarMic();
 
         int tipo = Build.VERSION.SDK_INT >= 26
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -243,11 +535,6 @@ public class FloatingService extends Service {
         panel.setVisibility(View.VISIBLE);
         lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         wm.updateViewLayout(raiz, lp);
-        km.requestFocus();
-        km.postDelayed(() -> {
-            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(km, InputMethodManager.SHOW_IMPLICIT);
-        }, 200);
     }
 
     private void achicar() {
@@ -287,7 +574,7 @@ public class FloatingService extends Service {
             g.setColor(Color.parseColor(GRIS));
             circulo.setColor(Color.parseColor(AZUL));
             burbuja.setText("$/km");
-            resultado.setText("Escribe km y precio\nMínimo: $" + miles(minimo) + " por km");
+            resultado.setText("Dicta: \"5 kilómetros a 10 mil\"\nMínimo: $" + miles(minimo) + " por km");
         }
         resultado.setBackground(g);
     }
