@@ -14,12 +14,16 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -85,6 +89,29 @@ public class FloatingService extends Service {
     private final Runnable tareaDesilenciar = this::desilenciar;
     private static final int[] FLUJOS = {AudioManager.STREAM_MUSIC, AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM};
 
+    // ---- Cuentakilómetros GPS y tiempo ----
+    private LocationManager lm;
+    private boolean midiendo = false;
+    private double metros = 0;
+    private Location ultima;
+    private long acumuladoMs = 0;
+    private long inicioMs = 0;
+    private TextView taximetro;
+    private Button botonViaje;
+    private final Runnable tic = new Runnable() {
+        @Override
+        public void run() {
+            mostrarViaje();
+            if (midiendo) h.postDelayed(this, 1000);
+        }
+    };
+    private final LocationListener gps = new LocationListener() {
+        @Override public void onLocationChanged(Location l) { nuevaPosicion(l); }
+        @Override public void onStatusChanged(String p, int s, Bundle b) { }
+        @Override public void onProviderEnabled(String p) { }
+        @Override public void onProviderDisabled(String p) { }
+    };
+
     @Override
     public IBinder onBind(Intent i) {
         return null;
@@ -110,6 +137,9 @@ public class FloatingService extends Service {
     @Override
     public void onDestroy() {
         h.removeCallbacksAndMessages(null);
+        if (lm != null) {
+            try { lm.removeUpdates(gps); } catch (Exception ignored) { }
+        }
         desilenciar();
         escuchando = false;
         if (sr != null) {
@@ -134,6 +164,115 @@ public class FloatingService extends Service {
                 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
 
+    private boolean tienePermisoGps() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    // ---------------- Cuentakilómetros GPS ----------------
+
+    private long msViaje() {
+        return acumuladoMs + (midiendo ? SystemClock.elapsedRealtime() - inicioMs : 0);
+    }
+
+    private static String reloj(long ms) {
+        long s = ms / 1000;
+        long hh = s / 3600, mm = (s % 3600) / 60, ss = s % 60;
+        if (hh > 0) return String.format(Locale.US, "%d:%02d:%02d", hh, mm, ss);
+        return String.format(Locale.US, "%02d:%02d", mm, ss);
+    }
+
+    private void iniciarViaje() {
+        if (midiendo) return;
+        if (!tienePermisoGps()) {
+            mensaje("Falta permiso de ubicación.\nÁbrelo en la app y dalo.");
+            return;
+        }
+        if (lm == null) lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+        if (lm == null || !lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            mensaje("Activa la ubicación (GPS)\ndel teléfono.");
+            return;
+        }
+        iniciarPrimerPlano();
+        try {
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, gps, Looper.getMainLooper());
+        } catch (Exception e) {
+            mensaje("No pude encender el GPS.\nRevisa el permiso de ubicación.");
+            return;
+        }
+        midiendo = true;
+        ultima = null;
+        inicioMs = SystemClock.elapsedRealtime();
+        h.removeCallbacks(tic);
+        h.post(tic);
+        actualizarBotonViaje();
+    }
+
+    private void pausarViaje() {
+        if (!midiendo) return;
+        acumuladoMs += SystemClock.elapsedRealtime() - inicioMs;
+        midiendo = false;
+        ultima = null;
+        if (lm != null) {
+            try { lm.removeUpdates(gps); } catch (Exception ignored) { }
+        }
+        h.removeCallbacks(tic);
+        mostrarViaje();
+        actualizarBotonViaje();
+        calcular();
+    }
+
+    private void reiniciarViaje() {
+        pausarViaje();
+        metros = 0;
+        acumuladoMs = 0;
+        ultima = null;
+        mostrarViaje();
+        actualizarBotonViaje();
+    }
+
+    private void nuevaPosicion(Location l) {
+        if (!midiendo || l == null) return;
+        if (l.hasAccuracy() && l.getAccuracy() > 35) return;
+        if (ultima == null) {
+            ultima = l;
+            return;
+        }
+        float d = ultima.distanceTo(l);
+        if (d < 5) return;
+        long seg = Math.max(1, (l.getElapsedRealtimeNanos() - ultima.getElapsedRealtimeNanos()) / 1000000000L);
+        if (d / seg > 60) {
+            // salto raro del GPS (más de 216 km/h): no se cuenta
+            ultima = l;
+            return;
+        }
+        metros += d;
+        ultima = l;
+        mostrarViaje();
+    }
+
+    private void mostrarViaje() {
+        if (taximetro == null) return;
+        double k = metros / 1000.0;
+        taximetro.setText(String.format(new Locale("es", "CL"), "Viaje GPS: %.2f km  ·  ⏱ %s", k, reloj(msViaje())));
+        if (midiendo && burbuja != null) {
+            burbuja.setText(String.format(new Locale("es", "CL"), "%.1f\nkm", k));
+        }
+    }
+
+    private void actualizarBotonViaje() {
+        if (botonViaje == null) return;
+        if (midiendo) botonViaje.setText("⏸ Pausar");
+        else if (msViaje() > 0) botonViaje.setText("▶ Seguir");
+        else botonViaje.setText("▶ Iniciar viaje");
+    }
+
+    private String resumenViaje() {
+        long min = Math.round(msViaje() / 60000.0);
+        return String.format(new Locale("es", "CL"), "Viaje: %.1f kilómetros en %d minutos", metros / 1000.0, min);
+    }
+
     private void iniciarPrimerPlano() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         Notification.Builder nb;
@@ -151,13 +290,14 @@ public class FloatingService extends Service {
                 .setOngoing(true)
                 .build();
         boolean mic = tienePermisoMic();
+        boolean ubic = tienePermisoGps();
         try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                int tipo = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-                if (mic) tipo |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            int tipo = 0;
+            if (Build.VERSION.SDK_INT >= 34) tipo |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            if (Build.VERSION.SDK_INT >= 30 && mic) tipo |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            if (Build.VERSION.SDK_INT >= 29 && ubic) tipo |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+            if (Build.VERSION.SDK_INT >= 29 && tipo != 0) {
                 startForeground(1, n, tipo);
-            } else if (Build.VERSION.SDK_INT >= 30 && mic) {
-                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             } else {
                 startForeground(1, n);
             }
@@ -334,6 +474,29 @@ public class FloatingService extends Service {
         if (lista == null) return;
         for (String s : lista) {
             String t = s.toLowerCase(new Locale("es"));
+            if (!t.contains("viaje")) continue;
+            if (t.contains("inici") || t.contains("empez") || t.contains("empiez") || t.contains("comenz")
+                    || t.contains("comienz") || t.contains("parti") || t.contains("segui") || t.contains("sigue")) {
+                iniciarViaje();
+                decir(midiendo ? "Viaje iniciado" : "No pude encender el GPS");
+                return;
+            }
+            if (t.contains("termin") || t.contains("fin") || t.contains("deten") || t.contains("detén")
+                    || t.contains("pausa") || t.contains("para")) {
+                pausarViaje();
+                decir(resumenViaje());
+                return;
+            }
+            if (t.contains("borra") || t.contains("reinicia") || t.contains("nuevo")) {
+                reiniciarViaje();
+                decir("Viaje en cero");
+                return;
+            }
+            decir(resumenViaje());
+            return;
+        }
+        for (String s : lista) {
+            String t = s.toLowerCase(new Locale("es"));
             if (t.contains("apaga") || t.contains("silencio") || t.contains("desactiva") || t.contains("pausa")) {
                 apagadoPorUsuario = true;
                 activarMic(false);
@@ -502,6 +665,29 @@ public class FloatingService extends Service {
         botonMic.setTextSize(15);
         panel.addView(botonMic, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        taximetro = new TextView(this);
+        taximetro.setTextSize(16);
+        taximetro.setTypeface(Typeface.DEFAULT_BOLD);
+        taximetro.setTextColor(Color.parseColor(AZUL));
+        taximetro.setGravity(Gravity.CENTER);
+        taximetro.setPadding(0, dp(8), 0, dp(2));
+        panel.addView(taximetro, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout filaViaje = new LinearLayout(this);
+        filaViaje.setOrientation(LinearLayout.HORIZONTAL);
+        botonViaje = boton("▶ Iniciar viaje", v -> {
+            if (midiendo) pausarViaje(); else iniciarViaje();
+        });
+        filaViaje.addView(botonViaje, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        filaViaje.addView(boton("A cero", v -> reiniciarViaje()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        filaViaje.addView(boton("Pasar a KM", v -> {
+            if (metros > 0) km.setText(String.format(Locale.US, "%.1f", metros / 1000.0));
+            precio.requestFocus();
+        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
+        panel.addView(filaViaje);
+        mostrarViaje();
+        actualizarBotonViaje();
+
         LinearLayout fila = new LinearLayout(this);
         fila.setOrientation(LinearLayout.HORIZONTAL);
         fila.addView(boton("Borrar", v -> {
@@ -514,7 +700,7 @@ public class FloatingService extends Service {
         panel.addView(fila);
 
         panel.setVisibility(View.GONE);
-        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(250), ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT);
         pp.topMargin = dp(4);
         raiz.addView(panel, pp);
 
